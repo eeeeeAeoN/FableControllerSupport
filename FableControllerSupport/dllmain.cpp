@@ -45,6 +45,7 @@ XInputSetState_t DynXInputSetState = nullptr;
 
 HMODULE g_hSelfModule = nullptr;
 bool g_ConfigVibration = true;
+bool g_ConfigInvertRightStickY = false;
 
 static std::string TrimIniString(const std::string& s) {
     size_t start = 0;
@@ -80,14 +81,17 @@ static void LoadConfig(HMODULE hModule) {
         if (out.is_open()) {
             out << "[Settings]\n"
                 << "; Enable or disable controller vibration/rumble (true/false)\n"
-                << "Vibration=true\n";
+                << "Vibration=true\n"
+                << "; Invert the right stick Y axis (true/false)\n"
+                << "InvertRightStickY=false\n";
             out.close();
         }
-        LogFmt("Created default config at %s (Vibration=%d)",
-            iniPath.c_str(), g_ConfigVibration ? 1 : 0);
+        LogFmt("Created default config at %s (Vibration=%d, InvertRightStickY=%d)",
+            iniPath.c_str(), g_ConfigVibration ? 1 : 0, g_ConfigInvertRightStickY ? 1 : 0);
         return;
     }
 
+    bool hasInvertRightStickY = false;
     std::string line;
     while (std::getline(in, line)) {
         std::string trimmed = TrimIniString(line);
@@ -102,9 +106,35 @@ static void LoadConfig(HMODULE hModule) {
         if (key == "vibration") {
             g_ConfigVibration = ParseIniBool(val, g_ConfigVibration);
         }
+        else if (key == "invertrightsticky") {
+            g_ConfigInvertRightStickY = ParseIniBool(val, g_ConfigInvertRightStickY);
+            hasInvertRightStickY = true;
+        }
     }
-    LogFmt("Loaded config from %s (Vibration=%d)",
-        iniPath.c_str(), g_ConfigVibration ? 1 : 0);
+    in.close();
+
+    if (!hasInvertRightStickY) {
+        bool needsLeadingNewline = false;
+        std::ifstream tailCheck(iniPath, std::ios::binary | std::ios::ate);
+        if (tailCheck.is_open() && tailCheck.tellg() > 0) {
+            tailCheck.seekg(-1, std::ios::end);
+            char lastCh = '\n';
+            tailCheck.get(lastCh);
+            needsLeadingNewline = (lastCh != '\n' && lastCh != '\r');
+        }
+        tailCheck.close();
+
+        std::ofstream out(iniPath, std::ios::out | std::ios::app);
+        if (out.is_open()) {
+            if (needsLeadingNewline) out << "\n";
+            out << "; Invert the right stick Y axis (true/false)\n"
+                << "InvertRightStickY=false\n";
+            out.close();
+        }
+    }
+
+    LogFmt("Loaded config from %s (Vibration=%d, InvertRightStickY=%d)",
+        iniPath.c_str(), g_ConfigVibration ? 1 : 0, g_ConfigInvertRightStickY ? 1 : 0);
 }
 
 void InitializeXInput() {
@@ -789,6 +819,7 @@ void __fastcall Hooked_CNewFrontend_Input(void* _this, void* edx) {
                 }
                 else if (cur->DeviceType == 1 && cur->EventType == 18) { // Right Stick IE_JOYSTICK_POSITION2
                     float ry = *(float*)((uintptr_t)cur + 4);
+                    if (g_ConfigInvertRightStickY) ry = -ry;
                     if (fabsf(ry) > 0.35f) {
                         g_IsControllerActive = true;
                         SetCursorHidden(true, "FENewInput_RStick");
@@ -2087,6 +2118,9 @@ void __fastcall Hooked_CInputManager_Update(void* _this, void* edx) {
                         if (cur->EventType == 18) {
                             g_FrameRightStickX = x;
                             g_FrameRightStickY = y;
+                            if (g_ConfigInvertRightStickY) {
+                                *(float*)((uintptr_t)cur + 4) = -y;
+                            }
                         }
                         if (fabsf(x) > 0.25f || fabsf(y) > 0.25f) {
                             g_IsControllerActive = true;
@@ -3849,6 +3883,13 @@ void __fastcall Hooked_CInputProcessInventory_ProcessInput(
         }
     }
 
+    if (g_ConfigInvertRightStickY && ev && ev->DeviceType == 1 && ev->EventType == 18) {
+        EngineInputEvent uninvertedEv = *ev;
+        *(float*)((uintptr_t)&uninvertedEv + 4) = -*(float*)((uintptr_t)&uninvertedEv + 4);
+        o_CInputProcessInventory_ProcessInput(_this, &uninvertedEv, processedInput);
+        return;
+    }
+
     o_CInputProcessInventory_ProcessInput(_this, ev, processedInput);
 }
 
@@ -3860,8 +3901,9 @@ void __fastcall Hooked_CInputProcessQuestCompletionUI_ProcessInput(
             float xy[2] = { 0.0f, 0.0f };
             typedef void(__thiscall* GetJoy_t)(const void*, float*);
             ((GetJoy_t)Retail::ADDR_CINPUTEVENT_GET_JOYSTICK_POS)(ev, xy);
-            if (fabsf(xy[1]) > 0.2f) {
-                IG_SendRightStickScroll(xy[0], xy[1]);
+            float ry = g_ConfigInvertRightStickY ? -xy[1] : xy[1];
+            if (fabsf(ry) > 0.2f) {
+                IG_SendRightStickScroll(xy[0], ry);
                 g_RightStickScrolledThisFrame = true;
                 IG_MarkPerformed(processedInput);
                 return;
