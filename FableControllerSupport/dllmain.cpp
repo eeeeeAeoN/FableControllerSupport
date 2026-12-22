@@ -2154,9 +2154,11 @@ void __fastcall Hooked_CInputManager_Update(void* _this, void* edx) {
 
     // Allow the manual D-Pad event injector to run for ALL controllers, 
     // including XInput, since we are wiping the raw hardware buffer.
+    // XInput LT/RT triggers are now synthesized as real DirectInput 0x36/0x37
+    // button events inside HookedGetDeviceData so CJoystick's button & maintained
+    // event state stays in sync (fixes RT spell mode + >250Hz + simultaneous LT+RT).
     if (!g_InjectedThisFrame) {
         ProcessDPadInjection();
-        ProcessXInputTriggerInjection();
         g_InjectedThisFrame = true; // Mark as injected to be perfectly safe against double-fires
     }
 
@@ -4852,12 +4854,14 @@ HRESULT WINAPI HookedGetDeviceState(IDirectInputDevice8W* _this, DWORD cbData, L
 }
 
 HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectData, LPDIDEVICEOBJECTDATA rgdod, LPDWORD pdwInOut, DWORD dwFlags) {
+    DWORD capacity = (pdwInOut != nullptr) ? *pdwInOut : 0;
     HRESULT hr = oGetDeviceData(_this, cbObjectData, rgdod, pdwInOut, dwFlags);
-    if (FAILED(hr) || rgdod == nullptr || pdwInOut == nullptr || *pdwInOut == 0) return hr;
+    if (FAILED(hr) || rgdod == nullptr || pdwInOut == nullptr) return hr;
 
     DInputDeviceCacheEntry devInfo = GetCachedDInputDeviceInfo(_this);
 
     if (devInfo.devType == DI8DEVTYPE_MOUSE) {
+        if (*pdwInOut == 0) return hr;
         bool significantInput = false;
         for (DWORD i = 0; i < *pdwInOut; i++) {
             DWORD ofs = rgdod[i].dwOfs;
@@ -4877,6 +4881,7 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
     }
 
     if (devInfo.devType == DI8DEVTYPE_KEYBOARD) {
+        if (*pdwInOut == 0) return hr;
         bool keyPressed = false;
         for (DWORD i = 0; i < *pdwInOut; i++) {
             if ((rgdod[i].dwData & 0x80) != 0) keyPressed = true;
@@ -4896,6 +4901,8 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
     if (useXInputPath && IsXInputActive(g_CachedXInputState) && !g_IsControllerActive) {
         g_IsControllerActive = true;
     }
+
+    if (!useXInputPath && *pdwInOut == 0) return hr;
 
     for (DWORD i = 0; i < *pdwInOut; i++) {
         DWORD originalOffset = rgdod[i].dwOfs;
@@ -4968,6 +4975,61 @@ HRESULT WINAPI HookedGetDeviceData(IDirectInputDevice8W* _this, DWORD cbObjectDa
             }
         }
     }
+
+    // Synthesize XInput LT/RT transitions as genuine DirectInput button 6 (0x36) / button 7 (0x37)
+    // events in rgdod so CJoystickDX::UpdateEvents updates its button state and maintained events
+    // natively (fixes RT spell mode, avoids >250Hz axis flood, and supports simultaneous LT + RT).
+    if (useXInputPath && (dwFlags & DIGDD_PEEK) == 0 && cbObjectData == sizeof(DIDEVICEOBJECTDATA)) {
+        // Compact out discarded 0x08 (0xFFFFFFFF) entries so we always have room to append trigger events.
+        DWORD writeIdx = 0;
+        for (DWORD i = 0; i < *pdwInOut; i++) {
+            if (rgdod[i].dwOfs != 0xFFFFFFFF) {
+                if (writeIdx != i) rgdod[writeIdx] = rgdod[i];
+                writeIdx++;
+            }
+        }
+        *pdwInOut = writeIdx;
+
+        XINPUT_STATE trig = g_CachedXInputState;
+        XINPUT_STATE fresh;
+        if (DynXInputGetState && g_ActiveXInputSlot != (DWORD)-1 &&
+            DynXInputGetState(g_ActiveXInputSlot, &fresh) == ERROR_SUCCESS) {
+            trig = fresh;
+        }
+
+        bool lt = (trig.Gamepad.bLeftTrigger > 30);
+        bool rt = (trig.Gamepad.bRightTrigger > 30);
+        static DWORD s_SynthTriggerSeq = 0x40000000u;
+        DWORD nowTick = GetTickCount();
+
+        if (lt != g_LT_State && *pdwInOut < capacity) {
+            g_LT_State = lt;
+            if (lt) {
+                g_IsControllerActive = true;
+                SetCursorHidden(true, "GetDevData_XInputLT");
+            }
+            DIDEVICEOBJECTDATA& ev = rgdod[(*pdwInOut)++];
+            ZeroMemory(&ev, sizeof(ev));
+            ev.dwOfs = 0x36; // DIJOFS_BUTTON6 -> LT
+            ev.dwData = lt ? 0x80 : 0x00;
+            ev.dwTimeStamp = nowTick;
+            ev.dwSequence = ++s_SynthTriggerSeq;
+        }
+        if (rt != g_RT_State && *pdwInOut < capacity) {
+            g_RT_State = rt;
+            if (rt) {
+                g_IsControllerActive = true;
+                SetCursorHidden(true, "GetDevData_XInputRT");
+            }
+            DIDEVICEOBJECTDATA& ev = rgdod[(*pdwInOut)++];
+            ZeroMemory(&ev, sizeof(ev));
+            ev.dwOfs = 0x37; // DIJOFS_BUTTON7 -> RT
+            ev.dwData = rt ? 0x80 : 0x00;
+            ev.dwTimeStamp = nowTick;
+            ev.dwSequence = ++s_SynthTriggerSeq;
+        }
+    }
+
     return hr;
 }
 
